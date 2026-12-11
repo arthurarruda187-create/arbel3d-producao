@@ -87,6 +87,7 @@ table{width:100%;border-collapse:collapse;font-size:15px}td,th{padding:8px;borde
  <section id="t-imp" hidden></section>
  <section id="t-cfg" hidden></section>
 </main>
+<script src="config.js"></script>
 <dialog id="dlg"><form id="dform" method="dialog"></form></dialog>
 <div id="toast" role="status"></div>
 
@@ -346,6 +347,7 @@ function vCfg(){const c=S.cfg;
   ${c.channels.map((x,i)=>`<div class="row" style="flex-wrap:nowrap"><input type="checkbox" data-chon="${i}" ${x.on?'checked':''} style="width:22px;height:22px;flex:none" aria-label="ativo"><input data-chn="${i}" value="${esc(x.n)}" style="flex:2"><input data-chf="${i}" value="${esc(x.fee)}" inputmode="decimal" style="flex:1" aria-label="taxa %" title="taxa %"><input data-chx="${i}" value="${esc(x.fix)}" inputmode="decimal" style="flex:1" aria-label="taxa fixa R$" title="taxa fixa R$"></div>`).join('')}
   <div class="mut">ativo · nome · taxa % · taxa fixa R$</div><button class="s" data-act="ch-add">+ Canal</button>
  </div>
+ ${cloudCard()}
  <div class="card" style="display:grid;gap:10px"><h3>Backup</h3><p class="mut">Copie tudo como texto para guardar, ou cole um backup para restaurar.</p>
   <div class="row"><button data-act="bk-file">Baixar backup</button><button data-act="bk-open">Abrir arquivo de backup</button><button data-act="bk-copy">Copiar backup</button><button data-act="bk-load">Colar backup</button></div><input type="file" id="bkf" accept=".json,application/json" hidden><p class="mut">Use para passar os dados do PC para o celular e vice-versa.</p></div>
  </div>`}
@@ -400,6 +402,11 @@ function act(b){const a=b.dataset.act,id=b.dataset.id;
  case 'cfg-save':{['kwh','kgPrice','pack','fail','profit','labor','lowG'].forEach(k=>S.cfg[k]=num($('#k-'+k).value));
   S.cfg.channels=S.cfg.channels.map((x,i)=>({...x,on:$(`[data-chon="${i}"]`).checked,n:$(`[data-chn="${i}"]`).value,fee:num($(`[data-chf="${i}"]`).value),fix:num($(`[data-chx="${i}"]`).value)}));putCfg();toast('Ajustes salvos');break}
  case 'ch-add':S.cfg.channels.push({id:uid(),n:'Novo canal',fee:0,fix:0,on:true});draw();break;
+ case 'fb-save':{try{let t=$('#fbc').value.trim();const m=t.match(/\{[\s\S]*\}/);t=m?m[0]:t;let o;try{o=JSON.parse(t)}catch(e){o=Function('return ('+t.replace(/^[^{]*/,'')+')')()}if(!o||!o.apiKey||!o.projectId)throw 0;localStorage.setItem('arbel3d-fb',JSON.stringify({apiKey:o.apiKey,authDomain:o.authDomain,projectId:o.projectId,appId:o.appId,storageBucket:o.storageBucket,messagingSenderId:o.messagingSenderId}));initCloud();toast('Nuvem configurada')}catch(e){toast('Configuração inválida')}break}
+ case 'fb-in':login();break;
+ case 'fb-out':fbAuth&&fbAuth.signOut();break;
+ case 'fb-reset':try{localStorage.removeItem('arbel3d-fb')}catch(e){}location.reload();break;
+ case 'fb-up':{let o=null;try{o=JSON.parse(localStorage.getItem('arbel3d')||'null')}catch(e){}if(!o){toast('Não há dados locais neste aparelho');break}restore(o);break}
  case 'bk-file':{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(S,null,1)],{type:'application/json'}));a.download='arbel3d-backup-'+today()+'.json';document.body.appendChild(a);a.click();a.remove();break}
  case 'bk-open':{const f=$('#bkf');f.onchange=async()=>{try{const o=JSON.parse(await f.files[0].text());await restore(o)}catch(e){toast('Arquivo de backup inválido')}f.value=''};f.click();break}
  case 'bk-copy':{const t=JSON.stringify(S);navigator.clipboard?.writeText(t).then(()=>toast('Backup copiado'),()=>dlg(`<h2>Backup</h2><textarea rows="8" readonly>${esc(t)}</textarea><button value="x">Fechar</button>`));break}
@@ -423,16 +430,48 @@ document.addEventListener('change',e=>{const o=e.target.dataset?.ost;if(o)put('o
 setInterval(()=>{if(['painel','prod'].includes(tab)&&!$('#dlg').open&&list('jobs').some(j=>j.status==='imprimindo'))draw()},30000);
 
 /* ---------- dados ---------- */
-function useLocal(){mode='local';try{const o=JSON.parse(localStorage.getItem('arbel3d')||'null');if(o){COLS.forEach(c=>S[c]=o[c]||{});S.cfg={...DEF,...o.cfg}}}catch(e){}$('#sync').textContent=location.protocol.startsWith('http')&&!location.hostname.endsWith('claude.ai')?'Dados neste aparelho':'Salvando só neste aparelho';draw()}
+let fbUser=null,fbAuth=null,unsubs=[];
+const FBV='10.12.2';
+const fbCfg=()=>{if(window.FIREBASE_CONFIG&&window.FIREBASE_CONFIG.apiKey)return window.FIREBASE_CONFIG;try{return JSON.parse(localStorage.getItem('arbel3d-fb')||'null')}catch(e){return null}};
+function useLocal(){mode='local';try{const o=JSON.parse(localStorage.getItem('arbel3d')||'null');if(o){COLS.forEach(c=>S[c]=o[c]||{});S.cfg={...DEF,...o.cfg}}}catch(e){}$('#sync').textContent=fbCfg()?'Entre para sincronizar':'Dados neste aparelho';draw()}
+function listen(base){
+ unsubs.forEach(u=>{try{u()}catch(e){}});unsubs=[];
+ const to=setTimeout(()=>{$('#sync').textContent='Ainda conectando…'},10000);
+ const err=()=>{clearTimeout(to);$('#sync').textContent='Sem conexão com os dados'};
+ const redraw=()=>{if(!$('#dlg').open&&!(tab==='calc'&&document.activeElement?.matches('#t-calc input')))draw()};
+ COLS.forEach(c=>unsubs.push(base.collection(c).onSnapshot(s=>{clearTimeout(to);const m={};s.docs.forEach(d=>m[d.id]={...d.data(),id:d.id});S[c]=m;$('#sync').textContent=s.metadata&&s.metadata.fromCache?'Offline · salva ao reconectar':'Sincronizado'+(fbUser?' · '+(fbUser.email||''):'');redraw()},err)));
+ unsubs.push(base.doc('config/main').onSnapshot(s=>{if(s.exists)S.cfg={...DEF,...s.data()};redraw()},err));
+}
+const loadJs=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
+async function initCloud(){
+ const cfg=fbCfg();if(!cfg)return;
+ try{$('#sync').textContent='Conectando à nuvem…';
+  for(const m of ['app','auth','firestore'])await loadJs(`https://www.gstatic.com/firebasejs/${FBV}/firebase-${m}-compat.js`);
+  if(!firebase.apps.length)firebase.initializeApp(cfg);
+  const fs=firebase.firestore();try{await fs.enablePersistence({synchronizeTabs:true})}catch(e){}
+  fbAuth=firebase.auth();
+  try{await fbAuth.getRedirectResult()}catch(e){toast('Login: '+(e.code||'erro'))}
+  fbAuth.onAuthStateChanged(u=>{fbUser=u;
+   if(u){const root=fs.collection('users').doc(u.uid);db={collection:c=>root.collection(c),doc:p=>{const [a,b]=p.split('/');return root.collection(a).doc(b)}};mode='db';listen(db)}
+   else{unsubs.forEach(x=>{try{x()}catch(e){}});unsubs=[];db=null;useLocal()}
+   draw()})
+ }catch(e){$('#sync').textContent='Nuvem indisponível · dados neste aparelho'}
+}
+async function login(){if(!fbAuth){toast('Configure a nuvem primeiro');return}const pv=new firebase.auth.GoogleAuthProvider();try{await fbAuth.signInWithPopup(pv)}catch(e){if(/popup|operation-not-supported/.test(e.code||''))fbAuth.signInWithRedirect(pv);else toast('Não consegui entrar: '+(e.code||''))}}
+function cloudCard(){
+ if(window.claude)return `<div class="card" style="display:grid;gap:10px"><h3>Nuvem</h3><p class="mut">Aqui no Claude os dados já ficam salvos na sua conta.</p></div>`;
+ const cfg=fbCfg();
+ if(!cfg)return `<div class="card" style="display:grid;gap:10px"><h3>Nuvem (Firebase)</h3><p class="mut">Cole a configuração do seu projeto Firebase para sincronizar PC e celular.</p><textarea id="fbc" rows="5" placeholder='{"apiKey":"…","authDomain":"…","projectId":"…","appId":"…"}'></textarea><button class="p" data-act="fb-save">Ligar nuvem</button></div>`;
+ return `<div class="card" style="display:grid;gap:10px"><h3>Nuvem (Firebase)</h3>
+ ${fbUser?`<p>Conectado como <b>${esc(fbUser.email||'')}</b>. Tudo que você muda aparece nos outros aparelhos.</p><div class="row"><button data-act="fb-up">Enviar dados deste aparelho</button><button class="w" data-act="fb-out">Sair</button></div><p class="mut">Use “Enviar dados deste aparelho” uma vez, no aparelho onde você já tinha cadastrado coisas.</p>`
+ :`<p class="mut">Entre com a sua conta Google para sincronizar.</p><button class="p" data-act="fb-in">Entrar com Google</button>`}
+ ${window.FIREBASE_CONFIG&&window.FIREBASE_CONFIG.apiKey?'':'<button class="s" data-act="fb-reset">Trocar configuração</button>'}</div>`}
 nav();TABS.forEach(([t])=>$('#t-'+t).hidden=t!==tab);draw();
 (async()=>{
- const to=setTimeout(()=>{if(mode==='load')$('#sync').textContent='Ainda conectando…'},10000);
- try{db=window.claude?await window.claude.use('db'):null}catch(e){db=null}
- if(!db){clearTimeout(to);useLocal();return}
- mode='db';$('#sync').textContent='Sincronizado';
- const err=()=>{$('#sync').textContent='Sem conexão com os dados'};
- COLS.forEach(c=>db.collection(c).onSnapshot(s=>{clearTimeout(to);const m={};s.docs.forEach(d=>m[d.id]={...d.data(),id:d.id});S[c]=m;if(!$('#dlg').open&&!(tab==='calc'&&document.activeElement?.matches('#t-calc input')))draw()},err));
- db.doc('config/main').onSnapshot(s=>{if(s.exists)S.cfg={...DEF,...s.data()};draw()},err);
+ if(window.claude){const to=setTimeout(()=>{if(mode==='load')$('#sync').textContent='Ainda conectando…'},10000);
+  try{db=await window.claude.use('db')}catch(e){db=null}clearTimeout(to);
+  if(db){mode='db';listen(db);return}}
+ useLocal();initCloud();
 })();
 }
 </script>
