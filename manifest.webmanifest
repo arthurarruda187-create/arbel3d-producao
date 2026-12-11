@@ -1,0 +1,17 @@
+{
+  "name": "Arbel3D Produção",
+  "short_name": "Arbel3D",
+  "description": "Custos, produção, filamentos e pedidos da Arbel3D",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#00463c",
+  "theme_color": "#00463c",
+  "lang": "pt-BR",
+  "icons": [
+    {"src": "icons/i192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "icons/i512.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "icons/m192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+    {"src": "icons/m512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}
