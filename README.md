@@ -6,6 +6,7 @@ App de gestão da produção de impressão 3D da Arbel3D: funciona no PC e no ce
 - **Calculadora**: importa `.gcode` / `.gcode.3mf` (Anycubic SlicerNext, Creality Print, OrcaSlicer, Bambu Studio), calcula custo (material, energia, desgaste, embalagem, mão de obra, reserva de falhas) e preço por canal de venda.
 - **Produção**: fila por impressora, tempo restante, concluir / falhou / cancelar e devolver filamento.
 - **Filamentos**: estoque de rolos, pesagem na balança (desconta a tara), alerta de rolo acabando, previsão de consumo.
+- **Imprimir na farm**: escolhe impressora e peça, monta a mesa sozinho (quantidade, *mesa cheia*, limite, espaço entre peças, suporte), mostra a prévia e envia para a produção. Com o STL da peça, baixa a mesa pronta em `.3mf` para abrir no fatiador.
 - **Pedidos**, **Catálogo** com estoque, **Painel** do mês e **manutenção** por horas impressas.
 
 ## Como instalar
