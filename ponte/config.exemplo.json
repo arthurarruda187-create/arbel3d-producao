@@ -1,8 +1,7 @@
 {
   "firebase_chave": "arbel3d-chave.json",
   "fatiadores": {
-    "anycubic": "C:\\Program Files\\AnycubicSlicerNext\\AnycubicSlicerNext.exe",
-    "orca": "C:\\Program Files\\OrcaSlicer\\orca-slicer.exe"
+    "anycubic": "C:\\Program Files\\AnycubicSlicerNext\\AnycubicSlicerNext.exe"
   },
   "pasta_modelos": "modelos",
   "so_fatiar": true,
@@ -12,14 +11,6 @@
       "ip": "192.168.0.51",
       "fatiador": "anycubic",
       "nivelar_mesa": true,
-      "perfil_maquina": "",
-      "perfil_processo": "",
-      "perfil_filamento": ""
-    },
-    "K1": {
-      "tipo": "k1",
-      "ip": "192.168.0.50",
-      "fatiador": "orca",
       "perfil_maquina": "",
       "perfil_processo": "",
       "perfil_filamento": ""

@@ -30,7 +30,7 @@ import traceback
 import zipfile
 from pathlib import Path
 
-VERSAO = "1.1"
+VERSAO = "1.2"
 BASE = Path(__file__).resolve().parent
 try:
     sys.stdout.reconfigure(encoding="utf-8")  # acentos no console do Windows
@@ -174,7 +174,7 @@ class Perfis:
 _perfis_cache: dict = {}
 
 
-def escrever_perfis(imp: dict, pasta: Path) -> tuple[Path, list[str], str]:
+def escrever_perfis(imp: dict, pasta: Path, ajustes: dict | None = None) -> tuple[Path, list[str], str]:
     qual, exe = fatiador_da(imp)
     if not exe.exists():
         raise RuntimeError(f"Não achei o fatiador ({qual}) em {exe}. Ajuste em config.json > fatiadores.")
@@ -191,9 +191,13 @@ def escrever_perfis(imp: dict, pasta: Path) -> tuple[Path, list[str], str]:
     proc.update({"compatible_printers": compat, "compatible_printers_condition": ""})
     fil.update({"compatible_printers": compat, "compatible_printers_condition": "",
                 "compatible_prints": [], "compatible_prints_condition": ""})
+    for chave, valor in (ajustes or {}).items():
+        if chave in AJUSTES_PERMITIDOS:
+            proc[chave] = str(valor)
     for nome, cfg in (("machine.json", maq), ("process.json", proc), ("filament.json", fil)):
         (pasta / nome).write_text(json.dumps(cfg, indent=1, ensure_ascii=False), encoding="utf-8")
     args = ["--load-settings", "machine.json;process.json", "--load-filaments", "filament.json"]
+    escrever_perfis.ultimo_processo = proc
     return exe, args, f"{qual}: {maq['name']} | {proc['name']} | {fil['name']}"
 
 
@@ -283,12 +287,14 @@ def achar_modelo(nome_peca: str) -> Path:
 
 # ---------------------------------------------------------------- fatiamento
 SUPORTE = {
-    "arquivo": [],
-    "nenhum": ["--enable-support=0"],
-    "criticas": ["--enable-support=1", "--support-critical-regions-only=1", "--support-on-build-plate-only=0"],
-    "mesa": ["--enable-support=1", "--support-critical-regions-only=0", "--support-on-build-plate-only=1"],
-    "tudo": ["--enable-support=1", "--support-critical-regions-only=0", "--support-on-build-plate-only=0"],
+    "arquivo": {},
+    "nenhum": {"enable_support": "0"},
+    "criticas": {"enable_support": "1", "support_critical_regions_only": "1", "support_on_build_plate_only": "0"},
+    "mesa": {"enable_support": "1", "support_critical_regions_only": "0", "support_on_build_plate_only": "1"},
+    "tudo": {"enable_support": "1", "support_critical_regions_only": "0", "support_on_build_plate_only": "0"},
 }
+AJUSTES_PERMITIDOS = {"layer_height", "sparse_infill_density", "wall_loops", "top_shell_layers", "bottom_shell_layers",
+                      "enable_support", "support_critical_regions_only", "support_on_build_plate_only"}
 
 
 def ler_estimativa(texto: str) -> tuple[float, float]:
@@ -303,13 +309,13 @@ def ler_estimativa(texto: str) -> tuple[float, float]:
     return minutos, float(g[1]) if g else 0.0
 
 
-def fatiar(imp: dict, plate: Path, pasta: Path, suporte: str) -> tuple[Path, float, float]:
-    exe, args_perfis, desc = escrever_perfis(imp, pasta)
+def fatiar(imp: dict, plate: Path, pasta: Path, suporte: str, ajustes: dict | None = None) -> tuple[Path, float, float]:
+    exe, args_perfis, desc = escrever_perfis(imp, pasta, {**(ajustes or {}), **SUPORTE.get(suporte, {})})
     log("Perfis: " + desc)
     saida = pasta / "saida"
     saida.mkdir(exist_ok=True)
     cmd = [str(exe), "--slice", "0", "--outputdir", "saida", *args_perfis, "--export-3mf", "mesa.gcode.3mf",
-           "--arrange", "0", "--orient", "0", *SUPORTE.get(suporte, []), plate.name]
+           "--arrange", "0", "--orient", "0", plate.name]
     log("Fatiando…")
     r = subprocess.run(cmd, cwd=pasta, capture_output=True, text=True, encoding="utf-8", errors="ignore",
                        timeout=int(CFG.get("tempo_max_fatiar_s", 1800)))
@@ -498,7 +504,7 @@ def processar(db, ref) -> None:
             pasta = Path(tmp)
             plate = pasta / "mesa.3mf"
             escrever_3mf(plate, p.get("product", "peca"), verts, tris, centros, girar)
-            gcode, minutos, gramas = fatiar(imp, plate, pasta, p.get("sup", "arquivo"))
+            gcode, minutos, gramas = fatiar(imp, plate, pasta, p.get("sup", "arquivo"), p.get("ajustes"))
             nome = nome_arquivo(p, len(centros))
             ref.update({"status": "enviando", "msg": f"Fatiado: {minutos/60:.0f}h{minutos%60:02.0f} · {gramas:.0f} g. Enviando…",
                         "sliceMin": round(minutos), "sliceG": round(gramas, 1), "file": nome, "at": int(time.time() * 1000)})
@@ -525,6 +531,74 @@ def processar(db, ref) -> None:
         ref.update({"status": "erro", "msg": msg[:500], "at": int(time.time() * 1000)})
 
 
+# ---------------------------------------------------------------- otimizar custo
+VARIANTES = [
+    ("Perfil atual", "Como a peça é impressa hoje", {}),
+    ("Camada 0,24 mm", "Mais rápida; linhas de camada um pouco mais visíveis", {"layer_height": "0.24"}),
+    ("Camada 0,28 mm", "Bem mais rápida; acabamento mais grosseiro", {"layer_height": "0.28"}),
+    ("Preenchimento 10%", "Menos plástico por dentro; um pouco menos rígida", {"sparse_infill_density": "10%"}),
+    ("Preenchimento 5%", "Mínimo por dentro; só para peças decorativas", {"sparse_infill_density": "5%"}),
+    ("2 paredes", "Paredes mais finas; menos resistente a impacto", {"wall_loops": "2"}),
+    ("Equilibrado", "Camada 0,24 + preenchimento 12% + 2 paredes",
+     {"layer_height": "0.24", "sparse_infill_density": "12%", "wall_loops": "2"}),
+    ("Econômico", "Camada 0,28 + preenchimento 10% + 2 paredes",
+     {"layer_height": "0.28", "sparse_infill_density": "10%", "wall_loops": "2"}),
+]
+
+
+def otimizar(db, ref) -> None:
+    from google.cloud import firestore as gfs
+
+    @gfs.transactional
+    def pegar(tr):
+        snap = ref.get(transaction=tr)
+        if not snap.exists or snap.get("status") != "pendente":
+            return None
+        tr.update(ref, {"status": "otimizando", "msg": "Preparando…", "at": int(time.time() * 1000)})
+        return snap.to_dict()
+
+    p = pegar(db.transaction())
+    if p is None:
+        return
+    log(f"Otimizando custo de {p.get('product')} ({p.get('printer')})")
+    try:
+        imp = impressora_do_pedido(p)
+        verts, tris, w, d = ler_stl(achar_modelo(p.get("product", "")))
+        base = dict(p.get("ajustes") or {})
+        sup = p.get("sup", "arquivo")
+        with tempfile.TemporaryDirectory(prefix="arbel3d-otim-") as tmp:
+            pasta = Path(tmp)
+            escrever_perfis(imp, pasta, {**base, **SUPORTE.get(sup, {})})
+            atual = escrever_perfis.ultimo_processo
+            fila_v, vistos = [], set()
+            for nome, desc, aj in VARIANTES:
+                efetivo = {k: v for k, v in aj.items() if str(atual.get(k)) != str(v)}
+                marca = frozenset(efetivo.items())
+                if nome != "Perfil atual" and (not efetivo or marca in vistos):
+                    continue  # igual a uma versão já incluída
+                vistos.add(marca)
+                fila_v.append((nome, desc, {**base, **aj}))
+            resultados = []
+            for i, (nome, desc, aj) in enumerate(fila_v, 1):
+                ref.update({"msg": f"Fatiando versão {i} de {len(fila_v)}: {nome}", "feito": i - 1, "total": len(fila_v)})
+                sub = pasta / f"v{i}"
+                sub.mkdir()
+                plate = sub / "peca.3mf"
+                escrever_3mf(plate, p.get("product", "peca"), verts, tris, [(w / 2 + 10, d / 2 + 10)], False)
+                try:
+                    _, minutos, gramas = fatiar(imp, plate, sub, sup, aj)
+                    resultados.append({"nome": nome, "desc": desc, "ajustes": aj, "min": round(minutos, 1), "g": round(gramas, 2)})
+                except Exception as e:  # noqa: BLE001
+                    resultados.append({"nome": nome, "desc": desc, "ajustes": aj, "erro": str(e)[:200]})
+                ref.update({"resultados": resultados})
+        ref.update({"status": "pronto", "msg": "", "feito": len(fila_v), "at": int(time.time() * 1000)})
+        log(f"Otimização de {p.get('product')} pronta: {len(resultados)} versões.")
+    except Exception as e:  # noqa: BLE001
+        msg = str(e) or type(e).__name__
+        log(f"Otimização: ERRO {msg}")
+        ref.update({"status": "erro", "msg": msg[:500], "at": int(time.time() * 1000)})
+
+
 def rodar() -> None:
     db = conectar_firestore()
     fila: "queue.Queue" = queue.Queue()
@@ -536,13 +610,15 @@ def rodar() -> None:
                 continue
             q = doc.collection("farmq").where("status", "==", "pendente")
             ouvindo[doc.id] = q.on_snapshot(lambda snaps, mudancas, t: [fila.put(s.reference) for s in snaps])
+            qo = doc.collection("otimq").where("status", "==", "pendente")
+            ouvindo[doc.id + ":otim"] = qo.on_snapshot(lambda snaps, mudancas, t: [fila.put(s.reference) for s in snaps])
             log(f"Ouvindo pedidos da conta {doc.id[:6]}…")
 
     def batimento():
         while True:
             try:
                 ouvir_usuarios()
-                for uid in list(ouvindo):
+                for uid in [u for u in ouvindo if ":" not in u]:
                     db.collection("users").document(uid).collection("bridge").document("status").set(
                         {"at": int(time.time() * 1000), "versao": VERSAO, "impressoras": list(CFG.get("impressoras", {}))})
             except Exception as e:  # noqa: BLE001
@@ -557,7 +633,7 @@ def rodar() -> None:
         if time.time() - vistos.get(ref.path, 0) < 5:
             continue
         vistos[ref.path] = time.time()
-        processar(db, ref)
+        (otimizar if ref.parent.id == "otimq" else processar)(db, ref)
 
 
 def testar() -> None:

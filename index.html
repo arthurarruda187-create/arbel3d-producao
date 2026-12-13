@@ -105,10 +105,10 @@ const today=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth
 const dt=t=>t?new Date(t).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
 const toast=m=>{const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove('on'),2200)};
 
-const COLS=['printers','spools','jobs','products','orders','farmq'];
+const COLS=['printers','spools','jobs','products','orders','farmq','otimq'];
 const DEF={kwh:0.80,kgPrice:130,pack:1,fail:5,profit:100,labor:0,lowG:150,
  channels:[{id:'direta',n:'Venda direta',fee:0,fix:0,on:true},{id:'site',n:'Site Arbel',fee:5,fix:0,on:true},{id:'ml',n:'Mercado Livre',fee:14,fix:6.75,on:false},{id:'shopee',n:'Shopee',fee:20,fix:4,on:false},{id:'tiktok',n:'TikTok Shop',fee:12,fix:4,on:false}]};
-const S={printers:{},spools:{},jobs:{},products:{},orders:{},farmq:{},bridge:null,cfg:JSON.parse(JSON.stringify(DEF))};
+const S={printers:{},spools:{},jobs:{},products:{},orders:{},farmq:{},otimq:{},bridge:null,cfg:JSON.parse(JSON.stringify(DEF))};
 let db=null,mode='load';
 const list=c=>Object.values(S[c]);
 const saveLocal=()=>{try{localStorage.setItem('arbel3d',JSON.stringify(S))}catch(e){}};
@@ -315,7 +315,7 @@ function oForm(o){o=o||{client:'',item:'',qty:1,channel:S.cfg.channels[0].n,tota
 /* ---------- CATÁLOGO ---------- */
 function vCat(){const ps=list('products').sort((a,b)=>a.name.localeCompare(b.name));
  return `<div class="sec-h"><h2>Catálogo</h2><span class="mut">Salve peças pela calculadora · use Imprimir para montar a mesa</span></div>
- ${ps.length?`<div class="scroll"><table class="stack"><thead><tr><th>Peça</th><th>Tamanho</th><th>Gramas</th><th>Tempo</th><th>Custo</th><th>Preço</th><th>Estoque</th><th></th></tr></thead><tbody>${ps.map(p=>`<tr><td><b>${esc(p.name)}</b></td><td>${p.w?N(p.w,1)+'×'+N(p.d,1)+' mm':'—'}</td><td>${N(p.gPer,1)} g</td><td>${hm(p.minPer)}</td><td>${R(p.cost)}</td><td>${R(p.price)}</td><td><button class="s" data-act="stk" data-id="${p.id}" data-d="-1" aria-label="menos">−</button> <b>${N(p.stock)}</b> <button class="s" data-act="stk" data-id="${p.id}" data-d="1" aria-label="mais">+</button></td><td><div class="row"><button class="s" data-act="p-farm" data-id="${p.id}">Imprimir</button><button class="s" data-act="p-use" data-id="${p.id}">Calcular</button><button class="s w" data-act="p-del" data-id="${p.id}">Excluir</button></div></td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Catálogo vazio. Na calculadora, use “Salvar no catálogo”.</div>'}`}
+ ${ps.length?`<div class="scroll"><table class="stack"><thead><tr><th>Peça</th><th>Tamanho</th><th>Gramas</th><th>Tempo</th><th>Custo</th><th>Preço</th><th>Estoque</th><th></th></tr></thead><tbody>${ps.map(p=>`<tr><td><b>${esc(p.name)}</b>${p.ajustesNome?`<div class="mut">${esc(p.ajustesNome)}</div>`:''}</td><td>${p.w?N(p.w,1)+'×'+N(p.d,1)+' mm':'—'}</td><td>${N(p.gPer,1)} g</td><td>${hm(p.minPer)}</td><td>${R(p.cost)}</td><td>${R(p.price)}</td><td><button class="s" data-act="stk" data-id="${p.id}" data-d="-1" aria-label="menos">−</button> <b>${N(p.stock)}</b> <button class="s" data-act="stk" data-id="${p.id}" data-d="1" aria-label="mais">+</button></td><td><div class="row"><button class="s" data-act="p-farm" data-id="${p.id}">Imprimir</button><button class="s" data-act="p-otim" data-id="${p.id}">Otimizar</button><button class="s" data-act="p-use" data-id="${p.id}">Calcular</button><button class="s w" data-act="p-del" data-id="${p.id}">Excluir</button></div></td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Catálogo vazio. Na calculadora, use “Salvar no catálogo”.</div>'}`}
 
 /* ---------- IMPRIMIR NA FARM ---------- */
 const SUP=[['arquivo','Como no arquivo'],['nenhum','Sem suporte'],['criticas','Só regiões críticas'],['mesa','Só tocando a mesa'],['tudo','Em todo lugar']];
@@ -356,7 +356,7 @@ function vFarm(){
  ${ps.length?`<div class="chips" style="margin-bottom:16px">${ps.map(p=>{const s=pState(p);return `<button data-act="f-pr" data-id="${esc(p.id)}" class="${F.printer===p.id?'on':''}" style="min-height:56px;border-radius:12px;text-align:left;line-height:1.2">${esc(p.name)}<br><small style="font-weight:500;opacity:.8">${s.t}</small></button>`}).join('')}</div>`:'<div class="empty" style="margin-bottom:16px">Cadastre impressoras na aba Impressoras.</div>'}
  <h3 style="margin-bottom:8px">2. Peça do catálogo</h3>
  ${cat.length?`<div class="chips" style="margin-bottom:16px">${cat.map(p=>`<button data-act="f-pc" data-id="${esc(p.id)}" class="${F.product===p.id?'on':''}">${esc(p.name)}</button>`).join('')}</div>`:'<div class="empty" style="margin-bottom:16px">Catálogo vazio. Salve peças pela Calculadora.</div>'}
- ${plate}${farmqList()}<input type="file" id="f-file" accept=".stl" hidden>`
+ ${plate}${P&&D?otimBox(P,D):''}${farmqList()}<input type="file" id="f-file" accept=".stl" hidden>`
 }
 /* STL -> malha, e mesa -> .3mf */
 function parseSTL(buf){const dv=new DataView(buf);const n=dv.getUint32(80,true);const P=[];
@@ -383,6 +383,19 @@ function bridgeBox(){if(mode!=='db')return `<div class="mut">Para imprimir diret
 const FQ={pendente:'Aguardando o PC',fatiando:'Fatiando',enviando:'Enviando',imprimindo:'Imprimindo',fatiado:'Fatiado (teste)',erro:'Erro'};
 function farmqList(){const q=list('farmq').sort((a,b)=>num(b.created)-num(a.created)).slice(0,8);if(!q.length)return '';
  return `<h3 style="margin:20px 0 8px">Mesas enviadas ao PC</h3><div class="grid">${q.map(x=>`<div class="card" style="display:grid;gap:6px"><div class="row sp"><b>${esc(x.qty)}× ${esc(x.product)}</b><span class="tag ${x.status==='erro'?'r':''}">${esc(FQ[x.status]||x.status)}</span></div><div class="mut">${esc(x.printer)} · ${dt(x.created)}${x.sliceMin?' · '+hm(x.sliceMin)+' · '+N(x.sliceG,1)+' g':''}</div>${x.msg&&x.status!=='imprimindo'?`<div class="mut">${esc(x.msg)}</div>`:''}${['erro','fatiado','imprimindo'].includes(x.status)?`<div class="row"><button class="s" data-act="f-qdel" data-id="${esc(x.id)}">Tirar da lista</button>${x.status==='erro'?`<button class="s" data-act="f-retry" data-id="${esc(x.id)}">Tentar de novo</button>`:''}</div>`:''}</div>`).join('')}</div>`}
+function otimBox(P,D){const o=list('otimq').filter(x=>x.productId===D.id).sort((a,b)=>num(b.created)-num(a.created))[0];
+ const btn=`<button class="p s" data-act="f-otim" ${bridgeOn()?'':'disabled'}>${o?'Otimizar de novo':'Otimizar custo'}</button>`;
+ let body='';
+ if(!o)body=`<p class="mut" style="margin:0">O programa do PC fatia esta peça em várias versões (camada, preenchimento, paredes) e mostra quanto cada uma custa. Nada é impresso.</p>`;
+ else if(['pendente','otimizando'].includes(o.status))body=`<p class="mut" style="margin:0">${esc(o.msg||'Aguardando o PC…')}</p>${o.total?`<div class="bar"><i style="width:${num(o.feito)/num(o.total)*100}%"></i></div>`:''}`;
+ else if(o.status==='erro')body=`<p class="tag r">${esc(o.msg)}</p>`;
+ const rs=(o&&o.resultados||[]).filter(r=>!r.erro&&num(r.g)>0);
+ if(rs.length){const c=r=>cost({grams:r.g,min:r.min,qty:1,printer:P.id,uses:F.spool&&S.spools[F.spool]?[{spool:F.spool,g:r.g}]:[],extra:D.extra,labMin:D.labMin,profit:D.profit}).per;
+  const base=rs.find(r=>r.nome==='Perfil atual');const cb=base?c(base):c(rs[0]);const ord=[...rs].sort((a,b)=>c(a)-c(b));const usando=JSON.stringify(D.ajustes||{});
+  body+=`<div style="display:grid;gap:6px">${ord.map((r,i)=>{const v=c(r),eco=cb>0?(1-v/cb)*100:0,atual=JSON.stringify(r.ajustes||{})===usando;
+   return `<div class="row sp" style="padding:8px 10px;border-radius:10px;background:${i===0?'var(--g2)':'transparent'};border:1px solid var(--ln)"><div style="flex:1 1 180px"><b>${esc(r.nome)}</b>${atual?' <span class="tag">em uso</span>':''}<div class="mut">${esc(r.desc)}</div><div class="mut">${N(r.g,1)} g · ${hm(r.min)}</div></div><div style="text-align:right"><b>${R(v)}</b><div class="mut" style="color:${eco>0.5?'var(--ok)':'var(--mut)'}">${eco>0.5?'−'+N(eco,0)+'%':r.nome==='Perfil atual'?'referência':'—'}</div>${atual?'':`<button class="s" data-act="f-otuse" data-o="${esc(o.id)}" data-n="${esc(r.nome)}">Usar</button>`}</div></div>`}).join('')}</div>
+  <p class="mut" style="margin:0">Custo por peça, com seus valores de filamento, energia e máquina. Versões mais baratas costumam ser menos resistentes ou mais ásperas: imprima uma de teste antes de trocar no catálogo.</p>`}
+ return `<div class="card" style="display:grid;gap:10px;margin-top:12px"><div class="row sp"><h3>Otimizar custo · ${esc(D.name)}</h3>${btn}</div>${D.ajustesNome?`<div class="mut">Usando: <b>${esc(D.ajustesNome)}</b></div>`:''}${body}</div>`}
 function farmAct(a,b){const D=S.products[F.product];
  switch(a){
  case 'f-pr':F.printer=b.dataset.id;break;
@@ -398,19 +411,24 @@ function farmAct(a,b){const D=S.products[F.product];
  case 'f-now':{const P=S.printers[F.printer];if(!bridgeOn()){toast('O programa do PC está desligado');return true}
   if(pState(P).busy){toast(P.name+' está imprimindo agora');return true}
   dlg(`<h2>Imprimir na ${esc(P.name)}?</h2><p><b>${N(F.qty)}× ${esc(D.name)}</b> · espaço ${N(F.gap,1)} mm · suporte: ${esc(SUP.find(s=>s[0]===F.sup)[1])}</p><p class="card" style="background:var(--c);color:#fff;border:0;padding:10px;margin:0">A impressão começa sozinha. Confira se a mesa da ${esc(P.name)} está vazia e limpa.</p><p class="mut">O PC precisa ter o arquivo “${esc(D.name)}.stl” na pasta modelos.</p><div class="row" style="justify-content:end"><button value="x">Cancelar</button><button class="p" value="ok">Mesa limpa, imprimir</button></div>`,()=>{farmAct('f-send',{dataset:{now:'1'}})});return true}
+ case 'f-otim':{const P=S.printers[F.printer];if(!bridgeOn()){toast('O programa do PC está desligado');return true}put('otimq',{id:uid(),status:'pendente',product:D.name,productId:D.id,printer:P.name,sup:F.sup,ajustes:D.ajustes||{},created:Date.now()});toast('Otimização enviada ao PC');return true}
+ case 'f-otuse':{const o=S.otimq[b.dataset.o];const r=(o.resultados||[]).find(x=>x.nome===b.dataset.n);if(!r)return true;const P=S.printers[F.printer];
+  const novo=cost({grams:r.g,min:r.min,qty:1,printer:P.id,uses:[],extra:D.extra,labMin:D.labMin,profit:D.profit}).per;
+  put('products',{...D,gPer:r.g,minPer:r.min,ajustes:r.ajustes||{},ajustesNome:r.nome==='Perfil atual'&&!Object.keys(r.ajustes||{}).length?'':r.nome,cost:Math.round(novo*100)/100});
+  toast(`${D.name}: custo ${R(D.cost)} → ${R(novo)} por peça`);return true}
  case 'f-qdel':del('farmq',b.dataset.id);return true;
  case 'f-retry':{const x=S.farmq[b.dataset.id];put('farmq',{...x,status:'pendente',msg:'',at:Date.now()});return true}
  case 'f-send':{const P=S.printers[F.printer];const [bx,by]=bedOf(P);const L=layout(bx,by,num(D.w),num(D.d),F.gap);const n=Math.min(F.qty,L.n);if(!n){toast('A peça não cabe nessa mesa');return true}
   const g=Math.round(num(D.gPer)*n*100)/100;const c={name:D.name,qty:n,grams:g,min:Math.round(num(D.minPer)*n),printer:P.id,uses:F.spool&&S.spools[F.spool]?[{spool:F.spool,g}]:[],profit:D.profit??S.cfg.profit,extra:D.extra||0,labMin:D.labMin||0};
   const j=sendJob(c,cost(c));put('jobs',{...j,gap:F.gap,sup:SUP.find(s=>s[0]===F.sup)[1]});
-  if(b.dataset.now){put('farmq',{id:uid(),status:'pendente',printer:P.name,printerId:P.id,product:D.name,productId:D.id,qty:n,gap:F.gap,sup:F.sup,bed:[bx,by],job:j.id,created:Date.now()});toast(`Mesa enviada ao PC: ${n}× ${D.name}`);draw();return true}
+  if(b.dataset.now){put('farmq',{id:uid(),status:'pendente',printer:P.name,printerId:P.id,product:D.name,productId:D.id,qty:n,gap:F.gap,sup:F.sup,ajustes:D.ajustes||{},bed:[bx,by],job:j.id,created:Date.now()});toast(`Mesa enviada ao PC: ${n}× ${D.name}`);draw();return true}
   toast(`${n} peças registradas na ${P.name}`+(F.qty>n?` · ${F.qty-n} ficaram para outra mesa`:''));go('prod');return true}
  default:return false}
  draw();return true}
 
 /* ---------- IMPRESSORAS ---------- */
 function vImp(){const ps=list('printers');
- return `<div class="sec-h"><h2>Impressoras</h2><div class="row">${ps.length?'':'<button data-act="pr-mine">Cadastrar Kobra X e K1</button>'}<button class="p" data-act="pr-new">Nova impressora</button></div></div>
+ return `<div class="sec-h"><h2>Impressoras</h2><div class="row">${ps.length?'':'<button data-act="pr-mine">Cadastrar Kobra X</button>'}<button class="p" data-act="pr-new">Nova impressora</button></div></div>
  ${ps.length?`<div class="grid">${ps.map(p=>`<div class="card" style="display:grid;gap:8px"><div class="row sp"><h3>${esc(p.name)}</h3><span class="mut">${esc(p.model)} · mesa ${N(bedOf(p)[0])}×${N(bedOf(p)[1])}</span></div>
  <div class="g2"><div><div class="mut">Horas impressas</div><div class="big" style="font-size:22px">${N(p.hours,1)} h</div></div><div><div class="mut">Custo/hora máquina</div><div class="big" style="font-size:22px">${R(num(p.price)/Math.max(1,num(p.life))+num(p.maintH)+num(p.w)/1000*S.cfg.kwh)}</div></div></div>
  ${(p.maint||[]).map((t,i)=>{const d=num(p.hours)-num(t.last);const due=d>=num(t.every);return `<div class="row sp"><span>${esc(t.n)} <span class="mut">${N(d)}/${N(t.every)} h</span></span>${due?`<button class="s w" data-act="mt-ok" data-id="${p.id}" data-i="${i}">Fiz</button>`:'<span class="tag">ok</span>'}</div>`}).join('')}
@@ -487,12 +505,13 @@ function act(b){const a=b.dataset.act,id=b.dataset.id;
   if(p){const beds=Math.ceil(num(o.qty)/Math.max(1,p.qtyBed||1));C.qty=Math.max(1,p.qtyBed||1);C.grams=Math.round(p.gPer*C.qty*100)/100;C.min=Math.round(p.minPer*C.qty);C.extra=p.extra||0;C.labMin=p.labMin||0;C.profit=p.profit??C.profit;if(p.printer)C.printer=p.printer;if(beds>1)toast(`Pedido precisa de ${beds} mesas`)}
   else C.qty=o.qty;put('orders',{...o,status:'produzindo'});go('calc');break}
  case 'p-use':{const p=S.products[id];C=freshCalc();Object.assign(C,{name:p.name,qty:p.qtyBed||1,grams:Math.round(p.gPer*(p.qtyBed||1)*100)/100,min:Math.round(p.minPer*(p.qtyBed||1)),extra:p.extra||0,labMin:p.labMin||0,profit:p.profit??C.profit});if(p.printer)C.printer=p.printer;go('calc');break}
+ case 'p-otim':F.product=id;F.qty=Math.max(1,num(S.products[id].qtyBed)||1);go('farm');setTimeout(()=>{const e=document.querySelector('[data-act=f-otim]');if(e)e.scrollIntoView({block:'center'})},50);break;
  case 'p-farm':F.product=id;F.qty=Math.max(1,num(S.products[id].qtyBed)||1);go('farm');break;
  case 'p-del':del('products',id);break;
  case 'stk':{const p=S.products[id];put('products',{...p,stock:Math.max(0,num(p.stock)+num(b.dataset.d))});break}
  case 'pr-new':prForm();break;case 'pr-edit':prForm(S.printers[id]);break;
  case 'pr-del':del('printers',id);$('#dlg').close();break;
- case 'pr-mine':put('printers',{id:uid(),name:'Kobra X',model:'Anycubic Kobra X',bx:260,by:260,w:150,price:2500,life:5000,maintH:0.3,hours:0,maint:MT()});put('printers',{id:uid(),name:'K1',model:'Creality K1',bx:220,by:220,w:200,price:3000,life:5000,maintH:0.3,hours:0,maint:MT()});toast('Confira consumo e preço pago em Editar');break;
+ case 'pr-mine':put('printers',{id:uid(),name:'Kobra X',model:'Anycubic Kobra X',bx:260,by:260,w:150,price:2500,life:5000,maintH:0.3,hours:0,maint:MT()});toast('Confira consumo e preço pago em Editar');break;
  case 'mt-ok':{const p=S.printers[id];const m=JSON.parse(JSON.stringify(p.maint));m[+b.dataset.i].last=num(p.hours);put('printers',{...p,maint:m});break}
  case 'cfg-save':{['kwh','kgPrice','pack','fail','profit','labor','lowG'].forEach(k=>S.cfg[k]=num($('#k-'+k).value));
   S.cfg.channels=S.cfg.channels.map((x,i)=>({...x,on:$(`[data-chon="${i}"]`).checked,n:$(`[data-chn="${i}"]`).value,fee:num($(`[data-chf="${i}"]`).value),fix:num($(`[data-chx="${i}"]`).value)}));putCfg();toast('Ajustes salvos');break}

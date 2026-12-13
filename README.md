@@ -7,10 +7,11 @@ App de gestão da produção de impressão 3D da Arbel3D: funciona no PC e no ce
 - **Produção**: fila por impressora, tempo restante, concluir / falhou / cancelar e devolver filamento.
 - **Filamentos**: estoque de rolos, pesagem na balança (desconta a tara), alerta de rolo acabando, previsão de consumo.
 - **Imprimir na farm**: escolhe impressora e peça, monta a mesa sozinho (quantidade, *mesa cheia*, limite, espaço entre peças, suporte), mostra a prévia e envia para a produção. Com o STL da peça, baixa a mesa pronta em `.3mf` para abrir no fatiador.
+- **Otimizar custo**: o programa do PC fatia a peça em várias versões e o app mostra a mais barata.
 - **Pedidos**, **Catálogo** com estoque, **Painel** do mês e **manutenção** por horas impressas.
 
 ## Programa do PC (imprimir direto)
-A pasta [`ponte/`](ponte/) tem a **Ponte Arbel3D**: roda no PC, recebe as mesas do botão *Imprimir agora*, fatia no OrcaSlicer e manda para a K1 e a Kobra X. Veja o [LEIA-ME](ponte/LEIA-ME.md).
+A pasta [`ponte/`](ponte/) tem a **Ponte Arbel3D**: roda no PC, recebe as mesas do botão *Imprimir agora*, fatia no Anycubic Slicer Next e manda para a Kobra X; também otimiza o custo de cada peça. Veja o [LEIA-ME](ponte/LEIA-ME.md).
 
 ## Como instalar
 - **PC (Chrome/Edge)**: abra o link do site e clique no ícone de instalar na barra de endereço.
