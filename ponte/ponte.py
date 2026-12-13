@@ -1,11 +1,11 @@
-"""Ponte Arbel3D: recebe as mesas enviadas pelo app, fatia no OrcaSlicer e manda imprimir.
+"""Ponte Arbel3D: recebe as mesas enviadas pelo app, fatia (Anycubic Slicer Next ou OrcaSlicer) e manda imprimir.
 
 Fluxo de cada pedido (users/<uid>/farmq/<id> no Firestore, criado pelo botão "Imprimir agora"):
   pendente -> fatiando -> enviando -> imprimindo   (ou "erro", com a mensagem)
 
 - A mesa é montada aqui, a partir do STL em modelos/<nome da peça>.stl, com a mesma regra do app
   (grade centralizada, gira 90° se couber mais, espaço entre peças escolhido no app).
-- O fatiamento usa a linha de comando do OrcaSlicer com --arrange 0 (mantém as posições).
+- O fatiamento usa a linha de comando do Anycubic Slicer Next ou do OrcaSlicer (--arrange 0 mantém as posições).
 - Creality K1: envio HTTP em http://<ip>/upload/<arquivo> e início pelo WebSocket da porta 9999,
   como o próprio OrcaSlicer faz com o tipo de host "CrealityPrint".
 - Anycubic Kobra X: modo LAN, usando o projeto aberto kobra-x-mcp (envio + início).
@@ -30,7 +30,7 @@ import traceback
 import zipfile
 from pathlib import Path
 
-VERSAO = "1.0"
+VERSAO = "1.1"
 BASE = Path(__file__).resolve().parent
 try:
     sys.stdout.reconfigure(encoding="utf-8")  # acentos no console do Windows
@@ -58,41 +58,143 @@ def carregar_config() -> dict:
 
 CFG = carregar_config()
 
-# ---------------------------------------------------------------- perfis do OrcaSlicer
+# ---------------------------------------------------------------- fatiadores e perfis
+# Os dois são da mesma família (Bambu Studio -> OrcaSlicer -> Anycubic Slicer Next) e têm a mesma
+# linha de comando. Os perfis são "achatados" aqui (herança resolvida), como a linha de comando espera.
+FATIADORES = {
+    "anycubic": {"exe": r"C:\Program Files\AnycubicSlicerNext\AnycubicSlicerNext.exe", "dados": "AnycubicSlicerNext",
+                 "conf": "AnycubicSlicerNext.conf"},
+    "orca": {"exe": r"C:\Program Files\OrcaSlicer\orca-slicer.exe", "dados": "OrcaSlicer", "conf": "OrcaSlicer.conf"},
+}
 PERFIS_PADRAO = {
     "k1": ("Creality K1 (0.4 nozzle)", "0.20mm Standard @Creality K1 (0.4 nozzle)", "Generic PLA @Creality K1-all"),
-    "kobrax": ("Anycubic Kobra X 0.4 nozzle", "0.20mm Standard @Anycubic Kobra X 0.4 nozzle",
+    "kobrax": ("Anycubic Kobra X 0.4 nozzle", "0.20mm Standard @Anycubic Kobra X",
                "Anycubic PLA @Anycubic Kobra X 0.4 nozzle"),
 }
+FATIADOR_PADRAO = {"kobrax": "anycubic", "k1": "orca"}
+TIPOS = ("machine", "process", "filament")
 
 
-def pastas_de_perfis() -> list[Path]:
-    orca = Path(CFG.get("orca", ""))
-    pastas = [orca.parent / "resources" / "profiles"]
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        pastas.append(Path(appdata) / "OrcaSlicer" / "user")
-    pastas.append(Path.home() / ".config" / "OrcaSlicer" / "user")
-    return [p for p in pastas if p.exists()]
+def fatiador_da(imp: dict) -> tuple[str, Path]:
+    qual = imp.get("fatiador") or FATIADOR_PADRAO.get(imp.get("tipo", ""), "anycubic")
+    if qual not in FATIADORES:
+        raise RuntimeError(f"Fatiador '{qual}' desconhecido: use 'anycubic' ou 'orca'.")
+    exe = Path((CFG.get("fatiadores") or {}).get(qual) or FATIADORES[qual]["exe"])
+    return qual, exe
 
 
-def achar_perfil(valor: str) -> Path:
-    """Aceita caminho de arquivo .json ou o nome do perfil (como aparece no OrcaSlicer)."""
-    p = Path(valor)
-    if p.suffix.lower() == ".json" and p.exists():
-        return p
-    nome = valor[:-5] if valor.lower().endswith(".json") else valor
-    for pasta in pastas_de_perfis():
-        for arq in pasta.rglob(nome + ".json"):
-            return arq
-    raise RuntimeError(f"Perfil do OrcaSlicer não encontrado: '{valor}'. Confira o nome em config.json.")
+class Perfis:
+    """Perfis de sistema e do usuário de um fatiador, com a herança ("inherits") resolvida."""
+
+    def __init__(self, qual: str, exe: Path):
+        info = FATIADORES[qual]
+        dados = Path(os.environ.get("APPDATA", str(Path.home() / ".config"))) / info["dados"]
+        pasta_usuario = "default"
+        try:
+            texto = (dados / info["conf"]).read_text(encoding="utf-8-sig", errors="replace")
+            texto = re.sub(r"\n#[^\n]*\s*$", "", texto.rstrip())
+            pasta_usuario = (json.loads(texto).get("app") or {}).get("preset_folder") or "default"
+        except (OSError, ValueError, AttributeError):
+            pass
+        self.tab = {k: {} for k in TIPOS}
+        self.apelidos: dict = {}
+        self.escondidos = {k: {} for k in TIPOS}
+        sistema = dados / "system"
+        if not sistema.is_dir():
+            sistema = exe.parent / "resources" / "profiles"
+        for fab in (sorted(p for p in sistema.iterdir() if p.is_dir()) if sistema.is_dir() else []):
+            for k in TIPOS:
+                self._ler(k, fab / k, "system")
+        for k in TIPOS:
+            antes = dict(self.tab[k])
+            self._ler(k, dados / "user" / pasta_usuario / k, "user")
+            self.escondidos[k] = {n: p for n, p in antes.items() if self.tab[k][n] is not p}
+
+    def _ler(self, k: str, pasta: Path, origem: str) -> None:
+        if not pasta.is_dir():
+            return
+        for arq in sorted(pasta.rglob("*.json")):
+            try:
+                raw = json.loads(arq.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict) and raw.get("type") != "machine_model":
+                nome = raw.get("name") or arq.stem
+                item = {"nome": nome, "origem": origem, "raw": raw}
+                self.tab[k][nome] = item
+                self.apelidos.setdefault(k, {})[arq.stem] = item  # o nome do arquivo também vale
+
+    def _pai(self, k, p):
+        pai = p["raw"].get("inherits") or ""
+        if not pai:
+            return None
+        if pai == p["nome"]:
+            return self.escondidos[k].get(pai)
+        return self.tab[k].get(pai) or self.apelidos.get(k, {}).get(pai)
+
+    def achar(self, k: str, nome: str) -> dict:
+        if nome in self.tab[k]:
+            return self.tab[k][nome]
+        if nome in self.apelidos.get(k, {}):
+            return self.apelidos[k][nome]
+        achados = [p for n, p in self.tab[k].items() if nome.lower() in n.lower()
+                   and str(p["raw"].get("instantiation", "true")).lower() == "true"]
+        exatos = [p for p in achados if p["nome"].lower() == nome.lower()]
+        if exatos or len(achados) == 1:
+            return (exatos or achados)[0]
+        dica = ", ".join(sorted(p["nome"] for p in achados)[:8])
+        raise RuntimeError(f"Perfil '{nome}' não encontrado" + (f" (parecidos: {dica})" if dica else "") + ".")
+
+    def achatar(self, k: str, nome: str) -> dict:
+        cadeia, p = [], self.achar(k, nome)
+        while p is not None and len(cadeia) < 30:
+            cadeia.append(p)
+            pai = p["raw"].get("inherits") or ""
+            p = self._pai(k, p)
+            if pai and p is None:
+                raise RuntimeError(f"O perfil '{cadeia[-1]['nome']}' herda de '{pai}', que não foi encontrado.")
+        cfg: dict = {}
+        for item in reversed(cadeia):
+            cfg.update(item["raw"])
+        cfg.update({"name": cadeia[0]["nome"], "type": k, "inherits": "",
+                    "from": "system" if cadeia[0]["origem"] == "system" else "User"})
+        return cfg
+
+    def raiz_sistema(self, k: str, nome: str) -> str:
+        p = self.achar(k, nome)
+        for _ in range(30):
+            if p is None:
+                break
+            if p["origem"] == "system" and str(p["raw"].get("instantiation", "true")).lower() == "true":
+                return p["nome"]
+            p = self._pai(k, p)
+        return nome
 
 
-def perfis_da(imp: dict) -> tuple[Path, Path, Path]:
+_perfis_cache: dict = {}
+
+
+def escrever_perfis(imp: dict, pasta: Path) -> tuple[Path, list[str], str]:
+    qual, exe = fatiador_da(imp)
+    if not exe.exists():
+        raise RuntimeError(f"Não achei o fatiador ({qual}) em {exe}. Ajuste em config.json > fatiadores.")
+    if qual not in _perfis_cache:
+        _perfis_cache[qual] = Perfis(qual, exe)
+    st = _perfis_cache[qual]
     pad = PERFIS_PADRAO.get(imp.get("tipo", ""), ("", "", ""))
-    return (achar_perfil(imp.get("perfil_maquina") or pad[0]),
-            achar_perfil(imp.get("perfil_processo") or pad[1]),
-            achar_perfil(imp.get("perfil_filamento") or pad[2]))
+    nm, npr, nf = imp.get("perfil_maquina") or pad[0], imp.get("perfil_processo") or pad[1], imp.get("perfil_filamento") or pad[2]
+    maq, proc, fil = st.achatar("machine", nm), st.achatar("process", npr), st.achatar("filament", nf)
+    raiz = st.raiz_sistema("machine", nm)
+    if maq["name"] != raiz:
+        maq["inherits"] = raiz  # a linha de comando confere compatibilidade pelo perfil de sistema
+    compat = sorted({raiz, maq["name"]})
+    proc.update({"compatible_printers": compat, "compatible_printers_condition": ""})
+    fil.update({"compatible_printers": compat, "compatible_printers_condition": "",
+                "compatible_prints": [], "compatible_prints_condition": ""})
+    for nome, cfg in (("machine.json", maq), ("process.json", proc), ("filament.json", fil)):
+        (pasta / nome).write_text(json.dumps(cfg, indent=1, ensure_ascii=False), encoding="utf-8")
+    args = ["--load-settings", "machine.json;process.json", "--load-filaments", "filament.json"]
+    return exe, args, f"{qual}: {maq['name']} | {proc['name']} | {fil['name']}"
 
 
 # ---------------------------------------------------------------- STL e mesa
@@ -189,34 +291,57 @@ SUPORTE = {
 }
 
 
+def ler_estimativa(texto: str) -> tuple[float, float]:
+    m = re.search(r"total estimated time\s*[:=]\s*([^\n;]+)", texto, re.I) or \
+        re.search(r"estimated printing time[^=:\n]*[:=]\s*([^\n;]+)", texto, re.I)
+    minutos = 0.0
+    if m:
+        for qtd, un in re.findall(r"(\d+)\s*([dhms])", m[1]):
+            minutos += int(qtd) * {"d": 1440, "h": 60, "m": 1, "s": 1 / 60}[un]
+    g = re.search(r"total filament weight \[g\]\s*[:=]\s*([\d.]+)", texto, re.I) or \
+        re.search(r"filament used \[g\]\s*[:=]\s*([\d.]+)", texto, re.I)
+    return minutos, float(g[1]) if g else 0.0
+
+
 def fatiar(imp: dict, plate: Path, pasta: Path, suporte: str) -> tuple[Path, float, float]:
-    maquina, processo, filamento = perfis_da(imp)
-    saida = "mesa.gcode.3mf"
-    cmd = [CFG["orca"], "--arrange", "0", "--slice", "0",
-           "--load-settings", f"{maquina};{processo}", "--load-filaments", str(filamento),
-           "--outputdir", str(pasta), "--export-3mf", saida, *SUPORTE.get(suporte, []), str(plate)]
-    log("Fatiando: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=int(CFG.get("tempo_max_fatiar_s", 1800)),
-                       encoding="utf-8", errors="ignore")
-    arq = pasta / saida
-    if not arq.exists():
-        resultado = ""
-        rj = pasta / "result.json"
-        if rj.exists():
-            resultado = rj.read_text(encoding="utf-8", errors="ignore")[:400]
-        raise RuntimeError(f"O OrcaSlicer não gerou o arquivo (código {r.returncode}). {resultado} {r.stderr[-400:]}".strip())
-    with zipfile.ZipFile(arq) as z:
-        nomes = [n for n in z.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", n)]
-        if not nomes:
-            raise RuntimeError("O arquivo fatiado não tem G-code.")
-        gcode = pasta / "mesa.gcode"
-        gcode.write_bytes(z.read(nomes[0]))
-        seg = gramas = 0.0
-        if "Metadata/slice_info.config" in z.namelist():
-            info = z.read("Metadata/slice_info.config").decode("utf-8", "ignore")
-            m = re.search(r'key="prediction"\s+value="([\d.]+)"', info)
-            seg = float(m[1]) if m else 0.0
-            gramas = sum(float(x) for x in re.findall(r'key="weight"\s+value="([\d.]+)"', info))
+    exe, args_perfis, desc = escrever_perfis(imp, pasta)
+    log("Perfis: " + desc)
+    saida = pasta / "saida"
+    saida.mkdir(exist_ok=True)
+    cmd = [str(exe), "--slice", "0", "--outputdir", "saida", *args_perfis, "--export-3mf", "mesa.gcode.3mf",
+           "--arrange", "0", "--orient", "0", *SUPORTE.get(suporte, []), plate.name]
+    log("Fatiando…")
+    r = subprocess.run(cmd, cwd=pasta, capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                       timeout=int(CFG.get("tempo_max_fatiar_s", 1800)))
+    gcodes = sorted(saida.glob("plate_*.gcode"))
+    arq3mf = saida / "mesa.gcode.3mf"
+    gcode = pasta / "mesa.gcode"
+    seg = gramas = 0.0
+    if gcodes:
+        gcode.write_bytes(gcodes[0].read_bytes())
+    elif arq3mf.exists():
+        with zipfile.ZipFile(arq3mf) as z:
+            nomes = [n for n in z.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", n)]
+            if nomes:
+                gcode.write_bytes(z.read(nomes[0]))
+    if not gcode.exists():
+        resultado = (saida / "result.json").read_text(encoding="utf-8", errors="ignore")[:400] if (saida / "result.json").exists() else ""
+        log("Saída do fatiador:\n" + (r.stdout[-1500:] + r.stderr[-1500:]))
+        raise RuntimeError(f"O fatiador não gerou o G-code (código {r.returncode}). {resultado}".strip())
+    if arq3mf.exists():
+        with zipfile.ZipFile(arq3mf) as z:
+            if "Metadata/slice_info.config" in z.namelist():
+                info = z.read("Metadata/slice_info.config").decode("utf-8", "ignore")
+                m = re.search(r'key="prediction"\s+value="([\d.]+)"', info)
+                seg = float(m[1]) if m else 0.0
+                gramas = sum(float(x) for x in re.findall(r'key="weight"\s+value="([\d.]+)"', info))
+    if not seg or not gramas:
+        with open(gcode, "rb") as f:
+            cab = f.read(400000).decode("utf-8", "ignore")
+            f.seek(max(0, gcode.stat().st_size - 400000))
+            cab += f.read().decode("utf-8", "ignore")
+        mins, g = ler_estimativa(cab)
+        seg, gramas = seg or mins * 60, gramas or g
     return gcode, seg / 60, gramas
 
 
@@ -447,12 +572,11 @@ def testar() -> None:
             print(f"  ERRO {nome}: {e}")
 
     print("Testando a ponte Arbel3D…")
-    item("OrcaSlicer", lambda: CFG["orca"] if Path(CFG["orca"]).exists() else (_ for _ in ()).throw(RuntimeError(f"não achei {CFG['orca']}")))
     item("Chave do Firebase", lambda: (BASE / CFG.get("firebase_chave", "arbel3d-chave.json")).exists() or (_ for _ in ()).throw(RuntimeError("arquivo não encontrado")))
     pasta = BASE / CFG.get("pasta_modelos", "modelos")
     item("Pasta de modelos", lambda: f"{len(list(pasta.glob('*.stl')))} STL em {pasta}" if pasta.exists() else (_ for _ in ()).throw(RuntimeError(f"crie a pasta {pasta}")))
     for nome, imp in CFG.get("impressoras", {}).items():
-        item(f"{nome}: perfis", lambda imp=imp: " | ".join(p.stem for p in perfis_da(imp)))
+        item(f"{nome}: fatiador e perfis", lambda imp=imp: escrever_perfis(imp, Path(tempfile.mkdtemp(prefix="arbel3d-teste-")))[2])
         item(f"{nome}: rede ({imp.get('ip')})", lambda imp=imp: TESTE[imp["tipo"]](imp))
     item("Firestore", lambda: f"{len(list(conectar_firestore().collection('users').list_documents()))} conta(s) com dados")
     print("Tudo certo!" if ok else "Corrija os itens com ERRO e rode o teste de novo.")
