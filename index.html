@@ -321,6 +321,7 @@ function vCat(){const ps=list('products').sort((a,b)=>a.name.localeCompare(b.nam
 const SUP=[['arquivo','Como no arquivo'],['nenhum','Sem suporte'],['criticas','Só regiões críticas'],['mesa','Só tocando a mesa'],['tudo','Em todo lugar']];
 let F={printer:'',product:'',qty:1,gap:1,sup:'arquivo',spool:'',mesh:null,meshFor:''};
 function pState(p){const j=list('jobs').find(x=>x.printer===p.id&&x.status==='imprimindo');if(j){const g=prog(j);return{t:'imprimindo '+N(g.pct)+'%',busy:true}}const q=list('jobs').filter(x=>x.printer===p.id&&x.status==='fila').length;return{t:q?q+' na fila':'livre',busy:false}}
+const bedOf=P=>{if(num(P.bx))return[num(P.bx),num(P.by)||num(P.bx)];const m=(P.model+' '+P.name).toLowerCase();return /kobra\s*x/.test(m)?[260,260]:[220,220]};
 function layout(bx,by,w,d,gap){const fit=(W,D)=>{const c=Math.max(0,Math.floor((bx+gap)/(W+gap))),r=Math.max(0,Math.floor((by+gap)/(D+gap)));return{c,r,n:c*r,W,D}};const a=fit(w,d),b=fit(d,w);return b.n>a.n?{...b,rot:true}:{...a,rot:false}}
 function placeAll(L,qty,bx,by,gap){const n=Math.min(qty,L.n);if(!n)return[];const cols=Math.min(L.c,n),rows=Math.ceil(n/cols);const tw=cols*L.W+(cols-1)*gap,td=rows*L.D+(rows-1)*gap;const x0=(bx-tw)/2,y0=(by-td)/2;const out=[];for(let i=0;i<n;i++){const c=i%cols,r=Math.floor(i/cols);out.push({x:x0+c*(L.W+gap),y:y0+r*(L.D+gap)})}return out}
 function vFarm(){
@@ -328,7 +329,7 @@ function vFarm(){
  if(!S.printers[F.printer]){const free=ps.find(p=>!pState(p).busy)||ps[0];F.printer=free?free.id:''}
  const P=S.printers[F.printer],D=S.products[F.product];
  let plate='';
- if(P&&D){const bx=num(P.bx)||220,by=num(P.by)||220,w=num(D.w),d=num(D.d);
+ if(P&&D){const [bx,by]=bedOf(P),w=num(D.w),d=num(D.d);
   if(!w||!d)plate=`<div class="empty">Informe o tamanho da peça (largura × profundidade) ou carregue o STL dela para o app montar a mesa.<div class="row" style="justify-content:center;margin-top:10px"><button data-act="f-size">Informar tamanho</button><button data-act="f-stl">Carregar STL</button></div></div>`;
   else{const L=layout(bx,by,w,d,F.gap);const lim=Math.min(L.n,num(D.limit)||L.n);const pos=placeAll(L,F.qty,bx,by,F.gap);const over=F.qty>lim;
    const sc=100/Math.max(bx,by);
@@ -364,7 +365,7 @@ function parseSTL(buf){const dv=new DataView(buf);const n=dv.getUint32(80,true);
  const cx=(mn[0]+mx[0])/2,cy=(mn[1]+mx[1])/2;const V=[],T=[],idx=new Map();const vid=p=>{const x=+(p[0]-cx).toFixed(4),y=+(p[1]-cy).toFixed(4),z=+(p[2]-mn[2]).toFixed(4);const k=x+','+y+','+z;let i=idx.get(k);if(i===undefined){i=V.length;V.push([x,y,z]);idx.set(k,i)}return i};
  for(let i=0;i+2<P.length;i+=3){const a=vid(P[i]),b=vid(P[i+1]),c=vid(P[i+2]);if(a!==b&&b!==c&&a!==c)T.push([a,b,c])}
  return{V,T,w:mx[0]-mn[0],d:mx[1]-mn[1],h:mx[2]-mn[2]}}
-async function plate3mf(){const P=S.printers[F.printer],D=S.products[F.product];const bx=num(P.bx)||220,by=num(P.by)||220;const L=layout(bx,by,num(D.w),num(D.d),F.gap);const pos=placeAll(L,F.qty,bx,by,F.gap);
+async function plate3mf(){const P=S.printers[F.printer],D=S.products[F.product];const [bx,by]=bedOf(P);const L=layout(bx,by,num(D.w),num(D.d),F.gap);const pos=placeAll(L,F.qty,bx,by,F.gap);
  await loadZip();const M=F.mesh;const z=new JSZip();
  const v=M.V.map(p=>`<vertex x="${p[0]}" y="${p[1]}" z="${p[2]}"/>`).join(''),t=M.T.map(q=>`<triangle v1="${q[0]}" v2="${q[1]}" v3="${q[2]}"/>`).join('');
  const rot=L.rot?'0 1 0 -1 0 0 0 0 1':'1 0 0 0 1 0 0 0 1';
@@ -387,7 +388,7 @@ function farmAct(a,b){const D=S.products[F.product];
  case 'f-size':dlg(`<h2>Tamanho de “${esc(D.name)}”</h2><p class="mut">Medidas da peça vista de cima, em mm.</p><div class="g2"><label>Largura (X)<input name="w" inputmode="decimal" value="${esc(D.w||'')}" required></label><label>Profundidade (Y)<input name="d" inputmode="decimal" value="${esc(D.d||'')}" required></label></div><div class="row" style="justify-content:end"><button value="x" formnovalidate>Fechar</button><button class="p" value="ok">Salvar</button></div>`,d=>put('products',{...D,w:num(d.w),d:num(d.d)}));return true;
  case 'f-stl':case 'f-3mf':if(a==='f-3mf'&&F.mesh&&F.meshFor===D.id){plate3mf().catch(()=>toast('Não consegui gerar o arquivo'));return true}
   {const f=$('#f-file');f.onchange=async()=>{const file=f.files[0];f.value='';if(!file)return;try{const M=parseSTL(await file.arrayBuffer());F.mesh=M;F.meshFor=D.id;await put('products',{...S.products[D.id],w:Math.round(M.w*10)/10,d:Math.round(M.d*10)/10,h:Math.round(M.h*10)/10});toast(`Peça lida: ${N(M.w,1)}×${N(M.d,1)} mm`);if(a==='f-3mf')plate3mf()}catch(e){toast('Não consegui ler esse STL')}};f.click()}return true;
- case 'f-send':{const P=S.printers[F.printer];const bx=num(P.bx)||220,by=num(P.by)||220;const L=layout(bx,by,num(D.w),num(D.d),F.gap);const n=Math.min(F.qty,L.n);if(!n){toast('A peça não cabe nessa mesa');return true}
+ case 'f-send':{const P=S.printers[F.printer];const [bx,by]=bedOf(P);const L=layout(bx,by,num(D.w),num(D.d),F.gap);const n=Math.min(F.qty,L.n);if(!n){toast('A peça não cabe nessa mesa');return true}
   const g=Math.round(num(D.gPer)*n*100)/100;const c={name:D.name,qty:n,grams:g,min:Math.round(num(D.minPer)*n),printer:P.id,uses:F.spool&&S.spools[F.spool]?[{spool:F.spool,g}]:[],profit:D.profit??S.cfg.profit,extra:D.extra||0,labMin:D.labMin||0};
   const j=sendJob(c,cost(c));put('jobs',{...j,gap:F.gap,sup:SUP.find(s=>s[0]===F.sup)[1]});toast(`${n} peças enviadas para ${P.name}`+(F.qty>n?` · ${F.qty-n} ficaram para outra mesa`:''));go('prod');return true}
  default:return false}
@@ -396,7 +397,7 @@ function farmAct(a,b){const D=S.products[F.product];
 /* ---------- IMPRESSORAS ---------- */
 function vImp(){const ps=list('printers');
  return `<div class="sec-h"><h2>Impressoras</h2><div class="row">${ps.length?'':'<button data-act="pr-mine">Cadastrar Kobra X e K1</button>'}<button class="p" data-act="pr-new">Nova impressora</button></div></div>
- ${ps.length?`<div class="grid">${ps.map(p=>`<div class="card" style="display:grid;gap:8px"><div class="row sp"><h3>${esc(p.name)}</h3><span class="mut">${esc(p.model)} · mesa ${N(p.bx||220)}×${N(p.by||220)}</span></div>
+ ${ps.length?`<div class="grid">${ps.map(p=>`<div class="card" style="display:grid;gap:8px"><div class="row sp"><h3>${esc(p.name)}</h3><span class="mut">${esc(p.model)} · mesa ${N(bedOf(p)[0])}×${N(bedOf(p)[1])}</span></div>
  <div class="g2"><div><div class="mut">Horas impressas</div><div class="big" style="font-size:22px">${N(p.hours,1)} h</div></div><div><div class="mut">Custo/hora máquina</div><div class="big" style="font-size:22px">${R(num(p.price)/Math.max(1,num(p.life))+num(p.maintH)+num(p.w)/1000*S.cfg.kwh)}</div></div></div>
  ${(p.maint||[]).map((t,i)=>{const d=num(p.hours)-num(t.last);const due=d>=num(t.every);return `<div class="row sp"><span>${esc(t.n)} <span class="mut">${N(d)}/${N(t.every)} h</span></span>${due?`<button class="s w" data-act="mt-ok" data-id="${p.id}" data-i="${i}">Fiz</button>`:'<span class="tag">ok</span>'}</div>`}).join('')}
  <div class="row"><button class="s" data-act="pr-edit" data-id="${p.id}">Editar</button></div></div>`).join('')}</div>`:'<div class="empty">Nenhuma impressora. Cadastre as suas para o app calcular energia e desgaste.</div>'}`}
@@ -406,7 +407,7 @@ function prForm(p){p=p||{name:'',model:'',w:150,price:2500,life:5000,maintH:0.3,
  <div class="g2"><label>Apelido<input name="name" value="${esc(p.name)}" required placeholder="Filomena"></label><label>Modelo<input name="model" value="${esc(p.model)}"></label></div>
  <div class="g2"><label>Consumo médio (W)<input name="w" inputmode="decimal" value="${esc(p.w)}"></label><label>Preço pago (R$)<input name="price" inputmode="decimal" value="${esc(p.price)}"></label></div>
  <div class="g2"><label>Vida útil (h)<input name="life" inputmode="decimal" value="${esc(p.life)}"></label><label>Manutenção por hora (R$)<input name="maintH" inputmode="decimal" value="${esc(p.maintH)}"></label></div>
- <div class="g2"><label>Mesa X (mm)<input name="bx" inputmode="decimal" value="${esc(p.bx||220)}"></label><label>Mesa Y (mm)<input name="by" inputmode="decimal" value="${esc(p.by||220)}"></label></div>
+ <div class="g2"><label>Mesa X (mm)<input name="bx" inputmode="decimal" value="${esc(p.id?bedOf(p)[0]:220)}"></label><label>Mesa Y (mm)<input name="by" inputmode="decimal" value="${esc(p.id?bedOf(p)[1]:220)}"></label></div>
  <label>Horas já impressas<input name="hours" inputmode="decimal" value="${esc(p.hours)}"></label>
  <div class="row sp">${p.id?`<button type="button" class="w" data-act="pr-del" data-id="${p.id}">Excluir</button>`:'<span></span>'}<div class="row"><button value="x" formnovalidate>Fechar</button><button class="p" value="ok">Salvar</button></div></div>`,
  d=>{const o={...p,...d,w:num(d.w),price:num(d.price),life:num(d.life),maintH:num(d.maintH),hours:num(d.hours),bx:num(d.bx)||220,by:num(d.by)||220};if(!o.id)o.id=uid();put('printers',o)})}
@@ -477,7 +478,7 @@ function act(b){const a=b.dataset.act,id=b.dataset.id;
  case 'stk':{const p=S.products[id];put('products',{...p,stock:Math.max(0,num(p.stock)+num(b.dataset.d))});break}
  case 'pr-new':prForm();break;case 'pr-edit':prForm(S.printers[id]);break;
  case 'pr-del':del('printers',id);$('#dlg').close();break;
- case 'pr-mine':put('printers',{id:uid(),name:'Kobra X',model:'Anycubic Kobra X',bx:250,by:250,w:150,price:2500,life:5000,maintH:0.3,hours:0,maint:MT()});put('printers',{id:uid(),name:'K1',model:'Creality K1',bx:220,by:220,w:200,price:3000,life:5000,maintH:0.3,hours:0,maint:MT()});toast('Confira consumo e preço pago em Editar');break;
+ case 'pr-mine':put('printers',{id:uid(),name:'Kobra X',model:'Anycubic Kobra X',bx:260,by:260,w:150,price:2500,life:5000,maintH:0.3,hours:0,maint:MT()});put('printers',{id:uid(),name:'K1',model:'Creality K1',bx:220,by:220,w:200,price:3000,life:5000,maintH:0.3,hours:0,maint:MT()});toast('Confira consumo e preço pago em Editar');break;
  case 'mt-ok':{const p=S.printers[id];const m=JSON.parse(JSON.stringify(p.maint));m[+b.dataset.i].last=num(p.hours);put('printers',{...p,maint:m});break}
  case 'cfg-save':{['kwh','kgPrice','pack','fail','profit','labor','lowG'].forEach(k=>S.cfg[k]=num($('#k-'+k).value));
   S.cfg.channels=S.cfg.channels.map((x,i)=>({...x,on:$(`[data-chon="${i}"]`).checked,n:$(`[data-chn="${i}"]`).value,fee:num($(`[data-chf="${i}"]`).value),fix:num($(`[data-chx="${i}"]`).value)}));putCfg();toast('Ajustes salvos');break}
