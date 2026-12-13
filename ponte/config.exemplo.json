@@ -1,0 +1,23 @@
+{
+  "firebase_chave": "arbel3d-chave.json",
+  "orca": "C:\\Program Files\\OrcaSlicer\\orca-slicer.exe",
+  "pasta_modelos": "modelos",
+  "so_fatiar": false,
+  "impressoras": {
+    "K1": {
+      "tipo": "k1",
+      "ip": "192.168.0.50",
+      "perfil_maquina": "",
+      "perfil_processo": "",
+      "perfil_filamento": ""
+    },
+    "Kobra X": {
+      "tipo": "kobrax",
+      "ip": "192.168.0.51",
+      "nivelar_mesa": true,
+      "perfil_maquina": "",
+      "perfil_processo": "",
+      "perfil_filamento": ""
+    }
+  }
+}

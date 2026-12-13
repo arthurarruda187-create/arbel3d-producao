@@ -1,0 +1,8 @@
+config.json
+arbel3d-chave.json
+*-chave.json
+.venv/
+kobra-x-mcp/
+modelos/
+fatiados/
+ponte.log

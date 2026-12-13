@@ -1,0 +1,468 @@
+"""Ponte Arbel3D: recebe as mesas enviadas pelo app, fatia no OrcaSlicer e manda imprimir.
+
+Fluxo de cada pedido (users/<uid>/farmq/<id> no Firestore, criado pelo botão "Imprimir agora"):
+  pendente -> fatiando -> enviando -> imprimindo   (ou "erro", com a mensagem)
+
+- A mesa é montada aqui, a partir do STL em modelos/<nome da peça>.stl, com a mesma regra do app
+  (grade centralizada, gira 90° se couber mais, espaço entre peças escolhido no app).
+- O fatiamento usa a linha de comando do OrcaSlicer com --arrange 0 (mantém as posições).
+- Creality K1: envio HTTP em http://<ip>/upload/<arquivo> e início pelo WebSocket da porta 9999,
+  como o próprio OrcaSlicer faz com o tipo de host "CrealityPrint".
+- Anycubic Kobra X: modo LAN, usando o projeto aberto kobra-x-mcp (envio + início).
+
+Uso:  python ponte.py            (fica rodando)
+      python ponte.py --testar   (confere configuração, OrcaSlicer, perfis e impressoras)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import zipfile
+from pathlib import Path
+
+VERSAO = "1.0"
+BASE = Path(__file__).resolve().parent
+try:
+    sys.stdout.reconfigure(encoding="utf-8")  # acentos no console do Windows
+except Exception:
+    pass
+
+
+def log(msg: str) -> None:
+    linha = time.strftime("%d/%m %H:%M:%S ") + msg
+    print(linha, flush=True)
+    try:
+        with open(BASE / "ponte.log", "a", encoding="utf-8") as f:
+            f.write(linha + "\n")
+    except OSError:
+        pass
+
+
+def carregar_config() -> dict:
+    p = BASE / "config.json"
+    if not p.exists():
+        sys.exit("Falta o arquivo config.json. Copie config.exemplo.json para config.json e preencha.")
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+CFG = carregar_config()
+
+# ---------------------------------------------------------------- perfis do OrcaSlicer
+PERFIS_PADRAO = {
+    "k1": ("Creality K1 (0.4 nozzle)", "0.20mm Standard @Creality K1 (0.4 nozzle)", "Generic PLA @Creality K1-all"),
+    "kobrax": ("Anycubic Kobra X 0.4 nozzle", "0.20mm Standard @Anycubic Kobra X 0.4 nozzle",
+               "Anycubic PLA @Anycubic Kobra X 0.4 nozzle"),
+}
+
+
+def pastas_de_perfis() -> list[Path]:
+    orca = Path(CFG.get("orca", ""))
+    pastas = [orca.parent / "resources" / "profiles"]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        pastas.append(Path(appdata) / "OrcaSlicer" / "user")
+    pastas.append(Path.home() / ".config" / "OrcaSlicer" / "user")
+    return [p for p in pastas if p.exists()]
+
+
+def achar_perfil(valor: str) -> Path:
+    """Aceita caminho de arquivo .json ou o nome do perfil (como aparece no OrcaSlicer)."""
+    p = Path(valor)
+    if p.suffix.lower() == ".json" and p.exists():
+        return p
+    nome = valor[:-5] if valor.lower().endswith(".json") else valor
+    for pasta in pastas_de_perfis():
+        for arq in pasta.rglob(nome + ".json"):
+            return arq
+    raise RuntimeError(f"Perfil do OrcaSlicer não encontrado: '{valor}'. Confira o nome em config.json.")
+
+
+def perfis_da(imp: dict) -> tuple[Path, Path, Path]:
+    pad = PERFIS_PADRAO.get(imp.get("tipo", ""), ("", "", ""))
+    return (achar_perfil(imp.get("perfil_maquina") or pad[0]),
+            achar_perfil(imp.get("perfil_processo") or pad[1]),
+            achar_perfil(imp.get("perfil_filamento") or pad[2]))
+
+
+# ---------------------------------------------------------------- STL e mesa
+def ler_stl(caminho: Path):
+    dados = caminho.read_bytes()
+    pts = []
+    if len(dados) >= 84:
+        n = struct.unpack_from("<I", dados, 80)[0]
+        if 84 + n * 50 == len(dados):
+            for i in range(n):
+                o = 84 + i * 50 + 12
+                for k in range(3):
+                    pts.append(struct.unpack_from("<3f", dados, o + k * 12))
+    if not pts:
+        texto = dados.decode("utf-8", "ignore")
+        for m in re.finditer(r"vertex\s+(\S+)\s+(\S+)\s+(\S+)", texto):
+            pts.append((float(m[1]), float(m[2]), float(m[3])))
+    if len(pts) < 3:
+        raise RuntimeError(f"Não consegui ler o STL {caminho.name}.")
+    mn = [min(p[k] for p in pts) for k in range(3)]
+    mx = [max(p[k] for p in pts) for k in range(3)]
+    cx, cy = (mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2
+    idx: dict = {}
+    verts: list = []
+    tris: list = []
+
+    def vid(p):
+        chave = (round(p[0] - cx, 4), round(p[1] - cy, 4), round(p[2] - mn[2], 4))
+        i = idx.get(chave)
+        if i is None:
+            i = idx[chave] = len(verts)
+            verts.append(chave)
+        return i
+
+    for i in range(0, len(pts) - 2, 3):
+        a, b, c = vid(pts[i]), vid(pts[i + 1]), vid(pts[i + 2])
+        if a != b and b != c and a != c:
+            tris.append((a, b, c))
+    return verts, tris, mx[0] - mn[0], mx[1] - mn[1]
+
+
+def montar_grade(bx, by, w, d, gap, qtd):
+    def caber(W, D):
+        c = max(0, int((bx + gap) // (W + gap)))
+        r = max(0, int((by + gap) // (D + gap)))
+        return c, r, W, D
+    a, b = caber(w, d), caber(d, w)
+    girar = b[0] * b[1] > a[0] * a[1]
+    c, r, W, D = b if girar else a
+    n = min(qtd, c * r)
+    if n <= 0:
+        return [], girar, 0
+    cols = min(c, n)
+    rows = -(-n // cols)
+    tw, td = cols * W + (cols - 1) * gap, rows * D + (rows - 1) * gap
+    x0, y0 = (bx - tw) / 2, (by - td) / 2
+    centros = [(x0 + (i % cols) * (W + gap) + W / 2, y0 + (i // cols) * (D + gap) + D / 2) for i in range(n)]
+    return centros, girar, c * r
+
+
+def escrever_3mf(destino: Path, nome: str, verts, tris, centros, girar):
+    v = "".join(f'<vertex x="{x}" y="{y}" z="{z}"/>' for x, y, z in verts)
+    t = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in tris)
+    rot = "0 1 0 -1 0 0 0 0 1" if girar else "1 0 0 0 1 0 0 0 1"
+    nome_xml = re.sub(r'[<>&"]', "", nome)
+    objs = "".join(f'<object id="{i+1}" name="{nome_xml} {i+1}" type="model"><mesh><vertices>{v}</vertices>'
+                   f'<triangles>{t}</triangles></mesh></object>' for i in range(len(centros)))
+    itens = "".join(f'<item objectid="{i+1}" transform="{rot} {x:.3f} {y:.3f} 0"/>' for i, (x, y) in enumerate(centros))
+    modelo = ('<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xml:lang="pt-BR" '
+              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+              f'<resources>{objs}</resources><build>{itens}</build></model>')
+    with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+        z.writestr("3D/3dmodel.model", modelo)
+
+
+def achar_modelo(nome_peca: str) -> Path:
+    pasta = BASE / CFG.get("pasta_modelos", "modelos")
+    alvo = nome_peca.strip().lower()
+    for arq in pasta.glob("*.stl"):
+        if arq.stem.strip().lower() == alvo:
+            return arq
+    raise RuntimeError(f"Não achei o arquivo '{nome_peca}.stl' na pasta {pasta}. Coloque o STL da peça lá com esse nome.")
+
+
+# ---------------------------------------------------------------- fatiamento
+SUPORTE = {
+    "arquivo": [],
+    "nenhum": ["--enable-support=0"],
+    "criticas": ["--enable-support=1", "--support-critical-regions-only=1", "--support-on-build-plate-only=0"],
+    "mesa": ["--enable-support=1", "--support-critical-regions-only=0", "--support-on-build-plate-only=1"],
+    "tudo": ["--enable-support=1", "--support-critical-regions-only=0", "--support-on-build-plate-only=0"],
+}
+
+
+def fatiar(imp: dict, plate: Path, pasta: Path, suporte: str) -> tuple[Path, float, float]:
+    maquina, processo, filamento = perfis_da(imp)
+    saida = "mesa.gcode.3mf"
+    cmd = [CFG["orca"], "--arrange", "0", "--slice", "0",
+           "--load-settings", f"{maquina};{processo}", "--load-filaments", str(filamento),
+           "--outputdir", str(pasta), "--export-3mf", saida, *SUPORTE.get(suporte, []), str(plate)]
+    log("Fatiando: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=int(CFG.get("tempo_max_fatiar_s", 1800)),
+                       encoding="utf-8", errors="ignore")
+    arq = pasta / saida
+    if not arq.exists():
+        resultado = ""
+        rj = pasta / "result.json"
+        if rj.exists():
+            resultado = rj.read_text(encoding="utf-8", errors="ignore")[:400]
+        raise RuntimeError(f"O OrcaSlicer não gerou o arquivo (código {r.returncode}). {resultado} {r.stderr[-400:]}".strip())
+    with zipfile.ZipFile(arq) as z:
+        nomes = [n for n in z.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", n)]
+        if not nomes:
+            raise RuntimeError("O arquivo fatiado não tem G-code.")
+        gcode = pasta / "mesa.gcode"
+        gcode.write_bytes(z.read(nomes[0]))
+        seg = gramas = 0.0
+        if "Metadata/slice_info.config" in z.namelist():
+            info = z.read("Metadata/slice_info.config").decode("utf-8", "ignore")
+            m = re.search(r'key="prediction"\s+value="([\d.]+)"', info)
+            seg = float(m[1]) if m else 0.0
+            gramas = sum(float(x) for x in re.findall(r'key="weight"\s+value="([\d.]+)"', info))
+    return gcode, seg / 60, gramas
+
+
+# ---------------------------------------------------------------- envio: Creality K1
+def enviar_k1(imp: dict, gcode: Path, nome: str) -> None:
+    import requests
+    import websocket  # websocket-client
+    ip = imp["ip"]
+    with open(gcode, "rb") as f:
+        r = requests.post(f"http://{ip}/upload/{requests.utils.quote(nome)}",
+                          files={"file": (nome, f, "application/octet-stream")}, timeout=600)
+    if r.status_code >= 300:
+        raise RuntimeError(f"A K1 recusou o arquivo (HTTP {r.status_code}).")
+    log(f"K1: arquivo {nome} enviado.")
+    caminho = f"/usr/data/printer_data/gcodes/{nome}"
+    ws = websocket.create_connection(f"ws://{ip}:9999", timeout=10)
+    try:
+        ws.send(json.dumps({"method": "set", "params": {"opGcodeFile": "printprt:" + caminho}}))
+        try:
+            ws.recv()  # a K1 costuma fechar a conexão logo depois de aceitar: erro aqui é normal
+        except Exception:
+            pass
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+    log("K1: comando de impressão enviado.")
+
+
+def testar_k1(imp: dict) -> str:
+    import requests
+    r = requests.get(f"http://{imp['ip']}/info", timeout=5)
+    return f"respondeu (HTTP {r.status_code})"
+
+
+# ---------------------------------------------------------------- envio: Anycubic Kobra X
+_kobra = None
+
+
+def modulo_kobra(ip: str):
+    global _kobra
+    if _kobra is None:
+        os.environ["KOBRA_HOST"] = ip
+        pasta = BASE / "kobra-x-mcp"
+        if not (pasta / "server.py").exists():
+            raise RuntimeError("Falta a pasta kobra-x-mcp (rode o instalar.bat de novo).")
+        sys.path.insert(0, str(pasta))
+        import server as kobra  # noqa: E402
+        _kobra = kobra
+    return _kobra
+
+
+OK_KOBRA = {"accepted", "started", "received", "verified"}
+
+
+def enviar_kobra(imp: dict, gcode: Path, nome: str) -> None:
+    k = modulo_kobra(imp["ip"])
+    caminho = str(gcode.resolve())
+
+    async def rodar():
+        k.PRINTER = k.Printer(imp["ip"])  # um por execução: travas e conexões ficam no laço atual
+        try:
+            build_up = lambda: k._build_upload(caminho, nome)  # noqa: E731
+            plano = await build_up()
+            res = await k.PRINTER.perform(plano, build_up)
+            if res.get("outcome") not in OK_KOBRA:
+                raise RuntimeError(f"A Kobra X não aceitou o arquivo: {res.get('outcome')} {res.get('detail') or res.get('message') or ''}")
+            log(f"Kobra X: arquivo {nome} enviado.")
+            build_st = lambda: k._build_start(nome, bool(imp.get("nivelar_mesa", True)))  # noqa: E731
+            plano = await build_st()
+            res = await k.PRINTER.perform(plano, build_st)
+            if res.get("outcome") not in OK_KOBRA:
+                raise RuntimeError(f"A Kobra X não começou: {res.get('outcome')} {res.get('detail') or ''}. Confira no painel.")
+            log("Kobra X: impressão iniciada.")
+        finally:
+            await k.PRINTER.close()
+
+    try:
+        asyncio.run(rodar())
+    except k.Refused as e:  # recusas de segurança (ocupada, nome repetido...)
+        raise RuntimeError(f"Kobra X: {e}") from None
+
+
+def testar_kobra(imp: dict) -> str:
+    k = modulo_kobra(imp["ip"])
+
+    async def ler():
+        k.PRINTER = k.Printer(imp["ip"])
+        try:
+            _, estado = await k.PRINTER.fresh_state(("info",))
+            return f"conectada, estado {getattr(estado.status, 'name', estado.status)}"
+        finally:
+            await k.PRINTER.close()
+    return asyncio.run(ler())
+
+
+ENVIO = {"k1": enviar_k1, "kobrax": enviar_kobra}
+TESTE = {"k1": testar_k1, "kobrax": testar_kobra}
+
+
+# ---------------------------------------------------------------- Firestore
+def conectar_firestore():
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+    chave = BASE / CFG.get("firebase_chave", "arbel3d-chave.json")
+    if not chave.exists():
+        sys.exit(f"Falta a chave do Firebase: {chave.name}. Veja o LEIA-ME.")
+    firebase_admin.initialize_app(credentials.Certificate(str(chave)))
+    return firestore.client()
+
+
+def impressora_do_pedido(p: dict) -> dict:
+    imps = CFG.get("impressoras", {})
+    for nome, imp in imps.items():
+        if nome.strip().lower() == str(p.get("printer", "")).strip().lower():
+            return {"nome": nome, **imp}
+    raise RuntimeError(f"A impressora '{p.get('printer')}' não está no config.json da ponte (nomes: {', '.join(imps)}).")
+
+
+def nome_arquivo(p: dict, n: int) -> str:
+    base = re.sub(r"[^A-Za-z0-9 _.()+\-]", "", str(p.get("product", "mesa"))).strip()[:60] or "mesa"
+    return re.sub(r"\s+", "_", f"{base} x{n} {time.strftime('%d%m-%H%M%S')}") + ".gcode"
+
+
+def processar(db, ref) -> None:
+    from google.cloud import firestore as gfs
+
+    @gfs.transactional
+    def pegar(tr):
+        snap = ref.get(transaction=tr)
+        if not snap.exists or snap.get("status") != "pendente":
+            return None
+        tr.update(ref, {"status": "fatiando", "msg": "Montando a mesa e fatiando…", "at": int(time.time() * 1000)})
+        return snap.to_dict()
+
+    p = pegar(db.transaction())
+    if p is None:
+        return
+    uid = ref.parent.parent.id
+    job_ref = db.collection("users").document(uid).collection("jobs").document(p["job"]) if p.get("job") else None
+    log(f"Pedido {ref.id}: {p.get('qty')}x {p.get('product')} na {p.get('printer')}")
+    try:
+        imp = impressora_do_pedido(p)
+        stl = achar_modelo(p.get("product", ""))
+        verts, tris, w, d = ler_stl(stl)
+        bx, by = (p.get("bed") or [imp.get("mesa_x", 220), imp.get("mesa_y", 220)])[:2]
+        centros, girar, cabem = montar_grade(float(bx), float(by), w, d, float(p.get("gap", 1)), int(p.get("qty", 1)))
+        if not centros:
+            raise RuntimeError(f"A peça ({w:.0f}×{d:.0f} mm) não cabe na mesa de {bx}×{by} mm.")
+        if len(centros) < int(p.get("qty", 1)):
+            raise RuntimeError(f"Com o STL real ({w:.1f}×{d:.1f} mm) só cabem {cabem} peças, e o pedido é de {p.get('qty')}. Ajuste a quantidade no app.")
+        with tempfile.TemporaryDirectory(prefix="arbel3d-") as tmp:
+            pasta = Path(tmp)
+            plate = pasta / "mesa.3mf"
+            escrever_3mf(plate, p.get("product", "peca"), verts, tris, centros, girar)
+            gcode, minutos, gramas = fatiar(imp, plate, pasta, p.get("sup", "arquivo"))
+            nome = nome_arquivo(p, len(centros))
+            ref.update({"status": "enviando", "msg": f"Fatiado: {minutos/60:.0f}h{minutos%60:02.0f} · {gramas:.0f} g. Enviando…",
+                        "sliceMin": round(minutos), "sliceG": round(gramas, 1), "file": nome, "at": int(time.time() * 1000)})
+            if CFG.get("so_fatiar"):
+                destino = BASE / "fatiados"
+                destino.mkdir(exist_ok=True)
+                (destino / nome).write_bytes(gcode.read_bytes())
+                ref.update({"status": "fatiado", "msg": f"Modo só fatiar: arquivo salvo em fatiados/{nome}"})
+                return
+            ENVIO[imp["tipo"]](imp, gcode, nome)
+        agora = int(time.time() * 1000)
+        ref.update({"status": "imprimindo", "msg": "Imprimindo", "at": agora})
+        if job_ref:
+            novo = {"status": "imprimindo", "started": agora}
+            if minutos:
+                novo["min"] = round(minutos)
+            if gramas:
+                novo["grams"] = round(gramas, 1)
+            job_ref.update(novo)
+        log(f"Pedido {ref.id}: imprimindo.")
+    except Exception as e:  # noqa: BLE001
+        msg = str(e) or type(e).__name__
+        log(f"Pedido {ref.id}: ERRO {msg}\n{traceback.format_exc()}")
+        ref.update({"status": "erro", "msg": msg[:500], "at": int(time.time() * 1000)})
+
+
+def rodar() -> None:
+    db = conectar_firestore()
+    fila: "queue.Queue" = queue.Queue()
+    ouvindo: dict = {}
+
+    def ouvir_usuarios():
+        for doc in db.collection("users").list_documents():
+            if doc.id in ouvindo:
+                continue
+            q = doc.collection("farmq").where("status", "==", "pendente")
+            ouvindo[doc.id] = q.on_snapshot(lambda snaps, mudancas, t: [fila.put(s.reference) for s in snaps])
+            log(f"Ouvindo pedidos da conta {doc.id[:6]}…")
+
+    def batimento():
+        while True:
+            try:
+                ouvir_usuarios()
+                for uid in list(ouvindo):
+                    db.collection("users").document(uid).collection("bridge").document("status").set(
+                        {"at": int(time.time() * 1000), "versao": VERSAO, "impressoras": list(CFG.get("impressoras", {}))})
+            except Exception as e:  # noqa: BLE001
+                log(f"Aviso: {e}")
+            time.sleep(60)
+
+    threading.Thread(target=batimento, daemon=True).start()
+    log(f"Ponte Arbel3D {VERSAO} rodando. Deixe esta janela aberta. (Ctrl+C para sair)")
+    vistos: dict = {}
+    while True:
+        ref = fila.get()
+        if time.time() - vistos.get(ref.path, 0) < 5:
+            continue
+        vistos[ref.path] = time.time()
+        processar(db, ref)
+
+
+def testar() -> None:
+    ok = True
+
+    def item(nome, fn):
+        nonlocal ok
+        try:
+            print(f"  OK   {nome}: {fn() or ''}")
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"  ERRO {nome}: {e}")
+
+    print("Testando a ponte Arbel3D…")
+    item("OrcaSlicer", lambda: CFG["orca"] if Path(CFG["orca"]).exists() else (_ for _ in ()).throw(RuntimeError(f"não achei {CFG['orca']}")))
+    item("Chave do Firebase", lambda: (BASE / CFG.get("firebase_chave", "arbel3d-chave.json")).exists() or (_ for _ in ()).throw(RuntimeError("arquivo não encontrado")))
+    pasta = BASE / CFG.get("pasta_modelos", "modelos")
+    item("Pasta de modelos", lambda: f"{len(list(pasta.glob('*.stl')))} STL em {pasta}" if pasta.exists() else (_ for _ in ()).throw(RuntimeError(f"crie a pasta {pasta}")))
+    for nome, imp in CFG.get("impressoras", {}).items():
+        item(f"{nome}: perfis", lambda imp=imp: " | ".join(p.stem for p in perfis_da(imp)))
+        item(f"{nome}: rede ({imp.get('ip')})", lambda imp=imp: TESTE[imp["tipo"]](imp))
+    item("Firestore", lambda: f"{len(list(conectar_firestore().collection('users').list_documents()))} conta(s) com dados")
+    print("Tudo certo!" if ok else "Corrija os itens com ERRO e rode o teste de novo.")
+
+
+if __name__ == "__main__":
+    if "--testar" in sys.argv:
+        testar()
+    else:
+        try:
+            rodar()
+        except KeyboardInterrupt:
+            log("Ponte encerrada.")
